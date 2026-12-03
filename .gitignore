@@ -2,3 +2,5 @@ bin/
 tests/output/
 .codex/
 work/
+.a11y-history/
+MARKDOWN-ACCESSIBILITY-AUDIT.md
