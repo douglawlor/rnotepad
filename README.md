@@ -4,7 +4,7 @@ A small Windows utility that opens your chosen editor when you launch `notepad.e
 
 Written by **Doug Lawlor**, with assistance from **Codex**. The code and documentation are licensed under the [MIT License](LICENSE).
 
-## Use
+## How to use RNotepad
 
 1. Run `rnotepad.exe`. If Windows displays a SmartScreen warning, follow the [SmartScreen keyboard and screen reader instructions](#smartscreen-keyboard-and-screen-reader-instructions) below. The main window opens with focus on the editor executable field.
 2. Choose **Browse** or press **Alt+B** to select your editor's `.exe`, such as `notepad++.exe` or `Code.exe`. You can also type its path in the editor executable field. The editor must be installed where only administrators can change it, such as Program Files. See the [editor location requirement](#editor-location-requirement).
@@ -53,7 +53,7 @@ If you trust the source of your downloaded copy and want to run it:
 1. Press **Tab** or **Shift+Tab** until your screen reader announces **More info**, then press **Enter**.
 2. Read the expanded details using your screen reader. Confirm that the app is `rnotepad.exe`. An unsigned copy may show **Unknown publisher**; this is not confirmation that the file is safe.
 3. Press **Tab** or **Shift+Tab** until **Run anyway** is announced, then press **Enter**. Do not press Enter before checking which control has focus. The dialog's focus order and announcements can vary by Windows version and screen reader.
-4. Once RNotepad opens, continue with choosing your editor in step 2 of the Use instructions.
+4. Once RNotepad opens, continue with choosing your editor in step 2 of [How to use RNotepad](#how-to-use-rnotepad).
 
 To cancel instead, press **Tab** or **Shift+Tab** until your screen reader announces **Don't run**, then press **Enter**. If the warning is not being read, use **Alt+Tab** to select the SmartScreen dialog, listening to the window names as you switch. If your usual screen reader still cannot read it, Windows Narrator is another option: **Windows+Ctrl+Enter** starts or stops Narrator, as described in Microsoft's [Narrator introduction](https://support.microsoft.com/en-us/accessibility/windows/narrator/chapter-1-introducing-narrator). Avoid running two screen readers at once if their speech or keyboard commands conflict.
 
@@ -67,7 +67,7 @@ The SmartScreen warning is separate from the administrator approval prompt shown
 - Preserves file names, argument boundaries, and the caller's working directory. Notepad-specific switches are passed through; the selected editor must support the arguments you use.
 - Rejects `notepad.exe` and `rnotepad.exe` as replacement editors to prevent recursion. Do not select a renamed copy of either executable or a launcher that calls Notepad.
 - Accepts only editors that non-administrators cannot change, and checks this again on every redirected launch. See the [editor location requirement](#editor-location-requirement).
-- Supports Windows 11's filtered Notepad entries. Enable saves the original alias-routing and `UseFilter` values, disables path filtering so the root redirect covers unmatched executable paths, and adds redirection to matching Notepad filters. Restore puts back the original values and preserves the filters and package metadata.
+- Supports Windows 11's filtered Notepad entries. Windows 11 can send Notepad launches through extra registry entries that would otherwise skip the redirect, so RNotepad updates those entries too and puts them back on Restore. In detail, Enable saves the original alias-routing and `UseFilter` values, disables path filtering so the root redirect covers unmatched executable paths, and adds redirection to matching Notepad filters. Restore puts back the original values and preserves the filters and package metadata.
 - Refuses to overwrite another tool's debugger, including one inside a matching filter. Restore also checks for subsequent changes by another tool before modifying any saved entry.
 - Applies to classic launches of `notepad.exe` and the repaired Windows Run command. Packaged Notepad launched directly through its executable, package, or URI can bypass this mechanism. Check the Run and command-prompt paths on your Windows installation after enabling.
 - A missing/uninstalled editor produces an error explaining the failure. Run `rnotepad` to choose another editor or restore Notepad.
@@ -84,7 +84,22 @@ Requires Windows with .NET Framework 4.8. No SDK, external packages, or download
 .\test.ps1
 ```
 
-Tests launch a harmless argument-recorder process to check command-line forwarding, validate editor rejection and debugger ownership, and inspect accessible control names and keyboard properties. They also check the editor location requirement and confirm that installation copies only the running RNotepad program. Registry regression tests recreate Windows 11's filtered entries and Run registration under a temporary current-user test key, verify upgrades, repeated saves and exact restoration, and check foreign-debugger conflicts and preservation of subsequent registration changes; the test key is removed afterward. Tests do not alter actual Notepad IFEO settings, PATH, or machine configuration. The Enable/UAC/Restore flow requires a manual check on the target Windows machine. Screen-reader behavior and enlarged display settings require manual testing as well.
+The automated tests check:
+
+- **Argument forwarding:** a harmless recorder program confirms that file names and other arguments reach the editor unchanged.
+- **Editor choices:** recursive or missing editors are rejected, and the [editor location requirement](#editor-location-requirement) is enforced.
+- **Installation:** installing copies only the running RNotepad program.
+- **Ownership:** RNotepad recognizes its own Notepad redirect and does not claim another tool's.
+- **Accessibility:** controls have accessible names, keyboard shortcuts, and a logical tab order.
+- **Registry behavior:** the tests recreate Windows 11's filtered Notepad entries and the Run registration under a temporary test key in your own user registry. They verify upgrades, repeated saves, and exact restoration. They also check that RNotepad refuses to overwrite another tool's redirect and keeps later changes made by other programs. The test key is removed afterward.
+
+The tests never change your actual Notepad redirect settings, PATH, or other machine configuration.
+
+These need a manual check on the target Windows machine:
+
+- Enabling and restoring through the Windows administrator approval prompt.
+- Screen reader behavior.
+- Enlarged display and text size settings.
 
 ## Recovery and removal
 
@@ -116,7 +131,7 @@ Author: **Doug Lawlor**, with assistance from **Codex**.
 
 RNotepad's code and documentation are MIT licensed. The full license is included below and in [LICENSE](LICENSE).
 
-MIT License
+### MIT License
 
 Copyright (c) 2026 Doug Lawlor
 
