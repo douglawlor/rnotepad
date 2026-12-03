@@ -46,6 +46,23 @@ internal static class Tests
                 catch (TargetInvocationException e) { rejected = e.InnerException is ArgumentException; }
                 Check(rejected, "reject invalid or recursive editor: " + Path.GetFileName(input));
             }
+            var validateProtected = program.GetMethod("ValidateProtectedEditor", flags);
+            string systemEditor = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            Check(string.Equals((string)validateProtected.Invoke(null, new object[] { systemEditor }), systemEditor, StringComparison.OrdinalIgnoreCase),
+                "accept an editor that only administrators, SYSTEM and TrustedInstaller can change");
+            bool unprotectedRejected = false;
+            string unprotectedMessage = "";
+            try { validateProtected.Invoke(null, new object[] { args[1] }); }
+            catch (TargetInvocationException e) { unprotectedRejected = e.InnerException is ArgumentException; unprotectedMessage = e.InnerException.Message; }
+            Check(unprotectedRejected && unprotectedMessage.Contains("Program Files"), "reject an editor in a user-writable folder and explain where to install it");
+            var readImage = settings.GetMethod("ReadMappedImage", flags);
+            string testsExe = Assembly.GetExecutingAssembly().Location;
+            IntPtr testsBase = System.Runtime.InteropServices.Marshal.GetHINSTANCE(typeof(Tests).Module);
+            Check(((byte[])readImage.Invoke(null, new object[] { testsExe, testsBase })).SequenceEqual(File.ReadAllBytes(testsExe)), "install copy reads the verified running image");
+            bool swapRejected = false;
+            try { readImage.Invoke(null, new object[] { args[1], testsBase }); }
+            catch (TargetInvocationException e) { swapRejected = e.InnerException is InvalidOperationException; }
+            Check(swapRejected, "install copy refuses a file that is not the running image");
             string own = (string)settings.GetProperty("DebuggerCommand", flags).GetValue(null, null);
             var owned = settings.GetMethod("IsOwned", flags);
             Check((bool)owned.Invoke(null, new object[] { own }), "recognize own debugger");
