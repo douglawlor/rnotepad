@@ -7,6 +7,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
@@ -36,7 +38,9 @@ namespace RNotepad
                 {
                     if (args.Length < 2 || !Path.GetFileName(args[1]).Equals("notepad.exe", StringComparison.OrdinalIgnoreCase))
                         throw new InvalidOperationException("The Notepad launch command is invalid.");
-                    string editor = Settings.ReadEditor();
+                    // Notepad launches from every account, including elevated ones, reach this
+                    // point. Recheck that only administrators can replace the editor.
+                    string editor = ValidateProtectedEditor(Settings.ReadEditor());
                     Launch(editor, args.Skip(2).ToArray());
                     return 0;
                 }
@@ -72,6 +76,74 @@ namespace RNotepad
             if (name.Equals("notepad.exe", StringComparison.OrdinalIgnoreCase) || name.Equals("rnotepad.exe", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Choose a different editor. Notepad and RNotepad would create a launch loop.");
             return path;
+        }
+
+        internal static string ValidateProtectedEditor(string input)
+        {
+            string path = ValidateEditor(input);
+            string problem = EditorProtectionProblem(path);
+            if (problem != null)
+                throw new ArgumentException(problem + " Notepad launches run the editor for every Windows user, including administrators, so another account or program could replace it to gain their permissions. " +
+                    "Choose an editor installed for all users under Program Files, or restore Notepad.");
+            return path;
+        }
+
+        // Rights that let an account replace or alter the editor file itself.
+        private const int FileChangeRights = (int)(FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership);
+        // Rights on the editor's folder that let an account add, replace or plant files (such as DLLs) beside it.
+        private const int FolderChangeRights = (int)(FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership);
+        // Rights on a higher folder that let an account remove, rename or re-permission the path below it.
+        private const int AncestorChangeRights = (int)(FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership);
+        private const int GenericWriteRights = 0x10000000 | 0x40000000; // GENERIC_ALL | GENERIC_WRITE
+
+        // Returns null when only Administrators, SYSTEM and TrustedInstaller can change the
+        // editor, its folder, or any folder above it; otherwise describes the problem.
+        internal static string EditorProtectionProblem(string path)
+        {
+            if (path.StartsWith(@"\\", StringComparison.Ordinal) || new DriveInfo(Path.GetPathRoot(path)).DriveType != DriveType.Fixed)
+                return "The editor must be on a local fixed drive.";
+            var file = new FileInfo(path);
+            if ((file.Attributes & FileAttributes.ReparsePoint) != 0) return "The editor path must not be a link.";
+            string account = UntrustedWriter(file.GetAccessControl(), FileChangeRights);
+            if (account != null) return account + " can change " + path + ".";
+            int rights = FolderChangeRights;
+            for (DirectoryInfo directory = file.Directory; directory != null; directory = directory.Parent, rights = AncestorChangeRights)
+            {
+                if (directory.Parent != null && (directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                    return "The editor path must not pass through a linked folder (" + directory.FullName + ").";
+                account = UntrustedWriter(directory.GetAccessControl(), rights);
+                if (account != null) return account + " can change the folder " + directory.FullName + ".";
+            }
+            return null;
+        }
+
+        private static string UntrustedWriter(FileSystemSecurity security, int rights)
+        {
+            var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (owner != null && !IsTrustedAccount(owner)) return AccountName(owner) + " (the owner)";
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow || (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                int mask = (int)rule.FileSystemRights;
+                var account = (SecurityIdentifier)rule.IdentityReference;
+                if ((mask & (rights | GenericWriteRights)) != 0 && !IsTrustedAccount(account)) return AccountName(account);
+            }
+            return null;
+        }
+
+        private static bool IsTrustedAccount(SecurityIdentifier sid)
+        {
+            return sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"; // NT SERVICE\TrustedInstaller
+        }
+
+        private static string AccountName(SecurityIdentifier sid)
+        {
+            try { return sid.Translate(typeof(NTAccount)).Value; }
+            catch (IdentityNotMappedException) { return sid.Value; }
         }
 
         internal static void Launch(string editor, string[] arguments)
@@ -263,7 +335,7 @@ namespace RNotepad
         internal static void Enable(string input)
         {
             RequireAdmin();
-            string editor = Program.ValidateEditor(input);
+            string editor = Program.ValidateProtectedEditor(input);
             using (var root = Machine())
             using (var ifeo = root.CreateSubKey(IfeoKey))
             {
@@ -450,15 +522,14 @@ namespace RNotepad
             Directory.CreateDirectory(Path.GetDirectoryName(InstalledExe));
             if (!string.Equals(source, InstalledExe, StringComparison.OrdinalIgnoreCase))
             {
-                if (File.Exists(InstalledExe))
+                // The source is usually in a user-writable folder, and a running executable can be
+                // renamed. Copy only the bytes of the file this elevated process is running from.
+                byte[] image = ReadMappedImage(source, Marshal.GetHINSTANCE(typeof(Program).Module));
+                if (!File.Exists(InstalledExe) || !image.SequenceEqual(File.ReadAllBytes(InstalledExe)))
                 {
-                    if (!File.ReadAllBytes(source).SequenceEqual(File.ReadAllBytes(InstalledExe)))
-                    {
-                        try { File.Copy(source, InstalledExe, true); }
-                        catch (IOException ex) { throw new IOException("Close the installed RNotepad window, then run your new copy and save again.", ex); }
-                    }
+                    try { File.WriteAllBytes(InstalledExe, image); }
+                    catch (IOException ex) { throw new IOException("Close the installed RNotepad window, then run your new copy and save again.", ex); }
                 }
-                else File.Copy(source, InstalledExe);
             }
             using (var app = root.CreateSubKey(AppKey))
             {
@@ -481,8 +552,49 @@ namespace RNotepad
                 }
             }
         }
-        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wparam, string lparam, uint flags, uint timeout, out IntPtr result);
+
+        // Reads the file at path, holding it open against writes and renames, after confirming
+        // through the kernel that it is the same file mapped at moduleBase.
+        internal static byte[] ReadMappedImage(string path, IntPtr moduleBase)
+        {
+            using (var stream = new FileStream(path, FileMode.Open, FileSystemRights.Read | FileSystemRights.ExecuteFile, FileShare.Read, 4096, FileOptions.None))
+            {
+                if (!IsMappedImage(stream.SafeFileHandle, moduleBase))
+                    throw new InvalidOperationException("The RNotepad program file changed while it was running. Download a fresh copy and try again.");
+                var bytes = new byte[stream.Length];
+                int offset = 0, read;
+                while (offset < bytes.Length && (read = stream.Read(bytes, offset, bytes.Length - offset)) > 0) offset += read;
+                if (offset != bytes.Length || stream.ReadByte() != -1) throw new IOException("Unable to read the RNotepad program file.");
+                return bytes;
+            }
+        }
+
+        private static bool IsMappedImage(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr moduleBase)
+        {
+            const uint PageReadOnly = 0x02, SecImage = 0x1000000, FileMapRead = 0x04;
+            IntPtr mapping = CreateFileMapping(file, IntPtr.Zero, PageReadOnly | SecImage, 0, 0, null);
+            if (mapping == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr view = MapViewOfFile(mapping, FileMapRead, 0, 0, UIntPtr.Zero);
+                if (view == IntPtr.Zero) return false;
+                try { return NtAreMappedFilesTheSame(moduleBase, view) == 0; }
+                finally { UnmapViewOfFile(view); }
+            }
+            finally { CloseHandle(mapping); }
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileMapping(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr attributes, uint protect, uint maximumSizeHigh, uint maximumSizeLow, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(IntPtr mapping, uint access, uint offsetHigh, uint offsetLow, UIntPtr bytes);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UnmapViewOfFile(IntPtr view);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("ntdll.dll")]
+        private static extern int NtAreMappedFilesTheSame(IntPtr firstView, IntPtr secondView);
 
         internal static void Restore()
         {
@@ -513,7 +625,10 @@ namespace RNotepad
                 catch (IOException)
                 {
                     string script = "$p='" + retired.Replace("'", "''") + "'; while(Test-Path -LiteralPath $p) { try { Remove-Item -LiteralPath $p -Force -ErrorAction Stop } catch { Start-Sleep -Seconds 2 } }";
-                    Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script))) {
+                    // Use the full path: an unqualified name is searched for first in this
+                    // program's folder, which may be a user-writable download location.
+                    string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                    Process.Start(new ProcessStartInfo(powershell,"-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script))) {
                         UseShellExecute = false, CreateNoWindow = true
                     });
                 }
@@ -563,6 +678,7 @@ namespace RNotepad
                 BackColor = SystemColors.Window, ForeColor = SystemColors.WindowText,
                 Text = "RNotepad lets you use your preferred text editor when you launch notepad.exe. It passes file names and other arguments to the editor you choose.\r\n\r\n" +
                     "Choose an editor: use Browse to select your editor's .exe file, such as Notepad++ or Visual Studio Code. Choose Enable / save and approve the Windows administrator prompt. RNotepad installs itself and redirects Notepad launches to that editor. These changes affect all Windows users.\r\n\r\n" +
+                    "Because every Windows user, including administrators, runs the editor you choose, it must be installed where only administrators can change it, such as Program Files. Editors installed for one user (for example, in your AppData folder) or in folders other users can change are refused. For Visual Studio Code, use the System Installer.\r\n\r\n" +
                     "Use your editor: press Windows+R, type notepad, and press Enter. You can also run notepad followed by a file name from a command prompt. Run rnotepad to change your editor later. Open a new command window after enabling; an existing Windows Terminal may need a restart.\r\n\r\n" +
                     "Files opened from File Explorer may still use Windows Notepad. Check Set Notepad file associations before Enable / save to open Windows Default apps. Confirm your preferred editor for each listed file type there. Some packaged Windows Notepad launches can bypass redirection.\r\n\r\n" +
                     "Restore Notepad returns the saved Notepad launch settings and uninstalls RNotepad after administrator approval. Default apps you chose in Windows remain until you change them there. Keep your downloaded copy of RNotepad if you want to enable it again.\r\n\r\n" +
@@ -672,7 +788,7 @@ namespace RNotepad
             string path = "";
             if (enabling)
             {
-                try { path = Program.ValidateEditor(editor.Text); editor.Text = path; }
+                try { path = Program.ValidateProtectedEditor(editor.Text); editor.Text = path; }
                 catch (Exception ex)
                 {
                     status.Text = ex.Message;
